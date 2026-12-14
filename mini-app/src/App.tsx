@@ -61,8 +61,8 @@ import {
 import { supabase } from './supabaseClient';
 
 // --- НАСТРОЙКИ ТВОЕГО КЛУБА (ЗАМЕНИ НА СВОИ ПОСЛЕ НАСТРОЙКИ ВК И RENDER) ---
-const VK_GROUP_ID = 123456789; // Числовой ID сообщества ВК (без минуса)
-const BOT_API_URL = 'https://твой-сервис.onrender.com'; // Ссылка на бота в Render
+const VK_GROUP_ID = 235910323; // Числовой ID сообщества ВК (без минуса)
+const BOT_API_URL = 'https://citrus-vk-club-1.onrender.com/'; // Ссылка на бота в Render
 
 type EventType = 'watering' | 'fertilizing' | 'blooming' | 'note';
 
