@@ -911,7 +911,7 @@ export function App() {
                 <View activePanel={activePanel}>
                   <Panel id="list">
                     <PanelHeader
-                      after={
+                      before={
                         <Button
                           size="s"
                           mode="primary"
