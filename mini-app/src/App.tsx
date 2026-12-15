@@ -462,11 +462,16 @@ export function App() {
           photo_200: '',
         };
 
-        try {
-          vkUser = await bridge.send('VKWebAppGetUserInfo');
-        } catch {
-          // Тестовый режим в браузере вне ВК
-        }
+              try {
+        vkUser = await Promise.race([
+          bridge.send('VKWebAppGetUserInfo'),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('VK Bridge timeout')), 2500)
+          ),
+        ]);
+      } catch {
+        // Тестовый режим в браузере вне ВК
+      }
 
         const allowed = await verifyMembership(vkUser.id);
         setHasAccess(allowed);
