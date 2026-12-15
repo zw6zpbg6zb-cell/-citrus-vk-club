@@ -300,6 +300,31 @@ export function App() {
     );
   };
 
+   // Вызов VK API с IP-адреса телефона через VK Bridge
+  const callVkApiFromClient = async <T = any>(
+    method: string,
+    params: Record<string, string | number>
+  ): Promise<T> => {
+    const stringParams: Record<string, string> = { v: '5.199' };
+    for (const [key, val] of Object.entries(params)) {
+      stringParams[key] = String(val);
+    }
+    try {
+      const res: any = await bridge.send('VKWebAppCallAPIMethod', {
+        method,
+        params: stringParams,
+      });
+      return res.response as T;
+    } catch (err: any) {
+      const msg =
+        err?.error_data?.error_reason?.error_msg ||
+        err?.error_data?.error_msg ||
+        err?.message ||
+        `Ошибка VK API (${method})`;
+      throw new Error(msg);
+    }
+  };
+
   // Загрузка выбранного файла из галереи в личный закрытый альбом «Цитрусинчик» пользователя ВК
   const uploadFileToPersonalVkAlbum = async (
     file: File,
@@ -317,27 +342,85 @@ export function App() {
         scope: 'photos',
       });
 
-      if (!tokenRes?.access_token) {
+      const userToken = tokenRes?.access_token;
+      if (!userToken) {
         showToast('Не выдано разрешение на сохранение фото в альбом ВК');
         return null;
       }
 
-      const response = await fetch(`${BOT_API_URL}/api/upload-vk-photo`, {
+      // 1. Ищем личный альбом «Цитрусинчик» с IP пользователя
+      const albums = await callVkApiFromClient<{
+        items?: Array<{ id: number; title: string }>;
+      }>('photos.getAlbums', { access_token: userToken });
+
+      let album = (albums.items || []).find((a) => a.title === 'Цитрусинчик');
+
+      // 2. Если альбома ещё нет — создаём закрытый («Только я»)
+      if (!album) {
+        album = await callVkApiFromClient<{ id: number; title: string }>(
+          'photos.createAlbum',
+          {
+            access_token: userToken,
+            title: 'Цитрусинчик',
+            description: 'Фотографии растений из дневника цитрусовода',
+            privacy_view: 'only_me',
+            privacy_comment: 'only_me',
+          }
+        );
+      }
+
+      // 3. Получаем адрес сервера загрузки
+      const uploadServer = await callVkApiFromClient<{ upload_url: string }>(
+        'photos.getUploadServer',
+        {
+          access_token: userToken,
+          album_id: album.id,
+        }
+      );
+
+      // 4. Отправляем файл на upload_url через наш сервер (чтобы обойти CORS)
+      const uploadResponse = await fetch(`${BOT_API_URL}/api/upload-vk-photo`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          user_token: tokenRes.access_token,
+          upload_url: uploadServer.upload_url,
           image_base64: compressedBase64,
-          caption,
         }),
       });
 
-      const data = await response.json();
-      if (!response.ok || !data.url) {
-        throw new Error(data.error || 'Ошибка загрузки фото');
+      const uploadResult = await uploadResponse.json();
+      if (
+        !uploadResponse.ok ||
+        !uploadResult.photos_list ||
+        uploadResult.photos_list === '[]'
+      ) {
+        throw new Error(
+          uploadResult.error || 'Сервер ВК не принял файл изображения'
+        );
       }
 
-      return data.url as string;
+      // 5. Сохраняем фото в альбоме с IP пользователя
+      const saved = await callVkApiFromClient<
+        Array<{ sizes?: Array<{ url: string; width: number; height: number }> }>
+      >('photos.save', {
+        access_token: userToken,
+        album_id: album.id,
+        server: uploadResult.server,
+        photos_list: uploadResult.photos_list,
+        hash: uploadResult.hash,
+        caption: caption.slice(0, 200),
+      });
+
+      const photo = saved[0];
+      const bestSize = (photo?.sizes || []).sort(
+        (a, b) => b.width * b.height - a.width * a.height
+      )[0];
+
+      if (!bestSize?.url) {
+        throw new Error('Не удалось получить ссылку на сохранённое фото');
+      }
+
+      return bestSize.url;
     } catch (err: any) {
       console.error('Upload error:', err);
       showToast(err?.message || 'Не удалось загрузить фото');
