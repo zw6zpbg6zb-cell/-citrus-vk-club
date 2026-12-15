@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import bridge from '@vkontakte/vk-bridge';
 import {
   AdaptivityProvider,
@@ -57,14 +57,31 @@ import {
   Users,
   Copy,
   ExternalLink,
+  Camera,
+  Bell,
+  Archive,
+  RotateCcw,
+  Clock,
+  Check,
+  Image as ImageIcon,
+  FileText,
 } from 'lucide-react';
 import { supabase } from './supabaseClient';
 
-// --- НАСТРОЙКИ ТВОЕГО КЛУБА (ЗАМЕНИ НА СВОИ ПОСЛЕ НАСТРОЙКИ ВК И RENDER) ---
-const VK_GROUP_ID = 235910323; // Числовой ID сообщества ВК (без минуса)
-const BOT_API_URL = 'https://citrus-vk-club.onrender.com'; // Ссылка на бота в Render
+const VK_GROUP_ID = 235910323;
+const VK_APP_ID = 54965338;
+const BOT_API_URL = 'https://citrus-vk-club.onrender.com';
 
-type EventType = 'watering' | 'fertilizing' | 'blooming' | 'note';
+type EventType =
+  | 'watering'
+  | 'fertilizing'
+  | 'spraying'
+  | 'repotting'
+  | 'blooming'
+  | 'photo'
+  | 'note';
+
+type ReminderType = 'spray' | 'fertilize' | 'water';
 
 interface ClubUser {
   vk_id: number;
@@ -72,6 +89,7 @@ interface ClubUser {
   last_name: string;
   photo_url: string;
   is_public: boolean;
+  notifications_enabled?: boolean;
 }
 
 interface Plant {
@@ -84,6 +102,12 @@ interface Plant {
   is_blooming: boolean;
   has_cuttings: boolean;
   last_watered_at: string | null;
+  watering_interval?: number;
+  fertilizing_interval?: number;
+  pot_volume?: number | null;
+  water_volume?: number | null;
+  notes?: string;
+  is_archived?: boolean;
 }
 
 interface CareLog {
@@ -92,26 +116,43 @@ interface CareLog {
   user_id: number;
   type: EventType;
   text: string;
+  photo_url?: string | null;
   event_date: string;
 }
 
-const DEFAULT_PLANT_PHOTO =
-  'https://images.unsplash.com/photo-1591857177580-dc82b9ac4e1e?w=300&q=80';
+interface PlantReminder {
+  id: number;
+  plant_id: string;
+  user_id: number;
+  type: ReminderType;
+  title: string;
+  interval_days: number;
+  remaining_runs: number | null;
+  next_due_date: string;
+  is_active: boolean;
+}
 
-function formatDaysAgo(isoDate: string | null): string {
-  if (!isoDate) return 'Ещё не поливали';
-  const diffDays = Math.floor((Date.now() - new Date(isoDate).getTime()) / 86400000);
-  if (diffDays <= 0) return 'Поливали сегодня';
-  if (diffDays === 1) return 'Поливали вчера';
-  if (diffDays > 30) return 'Поливали >30 дней назад';
-  const lastDigit = diffDays % 10;
-  const lastTwoDigits = diffDays % 100;
-  let word = 'дней';
+const DEFAULT_PLANT_PHOTO =
+  'https://images.unsplash.com/photo-1591857177580-dc82b9ac4e1e?w=600&q=80';
+
+function getDaysNoun(days: number): string {
+  const lastDigit = days % 10;
+  const lastTwoDigits = days % 100;
   if (lastTwoDigits < 11 || lastTwoDigits > 14) {
-    if (lastDigit === 1) word = 'день';
-    else if (lastDigit >= 2 && lastDigit <= 4) word = 'дня';
+    if (lastDigit === 1) return 'день';
+    if (lastDigit >= 2 && lastDigit <= 4) return 'дня';
   }
-  return `Поливали ${diffDays} ${word} назад`;
+  return 'дней';
+}
+
+function formatDaysAgo(isoDate: string | null | undefined, prefix = 'Поливали'): string {
+  if (!isoDate) return prefix === 'Поливали' ? 'Ещё не поливали' : 'не проводилось';
+  const diffDays = Math.floor((Date.now() - new Date(isoDate).getTime()) / 86400000);
+  if (diffDays <= 0) return prefix ? `${prefix} сегодня` : 'сегодня';
+  if (diffDays === 1) return prefix ? `${prefix} вчера` : 'вчера';
+  if (diffDays > 30) return prefix ? `${prefix} >30 дней назад` : '>30 дней назад';
+  const str = `${diffDays} ${getDaysNoun(diffDays)} назад`;
+  return prefix ? `${prefix} ${str}` : str;
 }
 
 function formatLogDate(isoDate: string): { dateStr: string; timeStr: string } {
@@ -129,6 +170,47 @@ function formatLogDate(isoDate: string): { dateStr: string; timeStr: string } {
   };
 }
 
+function addDaysToToday(days: number): string {
+  const d = new Date(Date.now() + days * 86400000);
+  return d.toISOString().slice(0, 10);
+}
+
+// Сжатие фото с телефона перед отправкой в личный альбом ВК
+function compressImageFile(file: File, maxSide = 1200, quality = 0.82): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Неверный формат изображения'));
+      img.onload = () => {
+        let { width, height } = img;
+        if (width > maxSide || height > maxSide) {
+          if (width > height) {
+            height = Math.round((height * maxSide) / width);
+            width = maxSide;
+          } else {
+            width = Math.round((width * maxSide) / height);
+            height = maxSide;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Ошибка обработки изображения'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export function App() {
   const [me, setMe] = useState<ClubUser | null>(null);
   const [loading, setLoading] = useState(true);
@@ -141,10 +223,11 @@ export function App() {
 
   const [myPlants, setMyPlants] = useState<Plant[]>([]);
   const [plantLogs, setPlantLogs] = useState<CareLog[]>([]);
+  const [plantReminders, setPlantReminders] = useState<PlantReminder[]>([]);
   const [plantSearch, setPlantSearch] = useState('');
-  const [plantFilter, setPlantFilter] = useState<'all' | 'dry' | 'blooming'>('all');
+  const [plantFilter, setPlantFilter] = useState<'all' | 'dry' | 'blooming' | 'archived'>('all');
 
-  const [detailTab, setDetailTab] = useState<'journal' | 'info'>('journal');
+  const [detailTab, setDetailTab] = useState<'care' | 'journal' | 'photos'>('care');
   const [logSearch, setLogSearch] = useState('');
   const [logTypeFilter, setLogTypeFilter] = useState<'all' | EventType>('all');
 
@@ -155,24 +238,56 @@ export function App() {
 
   const [activeModal, setActiveModal] = useState<string | null>(null);
   const [snackbar, setSnackbar] = useState<React.ReactNode | null>(null);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
 
+  // Поля добавления нового растения
   const [newPlantName, setNewPlantName] = useState('');
   const [newPlantSpecies, setNewPlantSpecies] = useState('');
   const [newPlantLocation, setNewPlantLocation] = useState('');
   const [newPlantPhoto, setNewPlantPhoto] = useState('');
   const [newPlantCuttings, setNewPlantCuttings] = useState(false);
+  const [newPlantWaterInterval, setNewPlantWaterInterval] = useState<number>(7);
+  const [newPlantPotVolume, setNewPlantPotVolume] = useState('');
+  const [newPlantWaterVolume, setNewPlantWaterVolume] = useState('1');
+  const [newPlantNotes, setNewPlantNotes] = useState('');
 
+  // Поля редактирования растения
+  const [editName, setEditName] = useState('');
+  const [editSpecies, setEditSpecies] = useState('');
+  const [editLocation, setEditLocation] = useState('');
+  const [editPhoto, setEditPhoto] = useState('');
+  const [editCuttings, setEditCuttings] = useState(false);
+  const [editWaterInterval, setEditWaterInterval] = useState<number>(7);
+  const [editPotVolume, setEditPotVolume] = useState('');
+  const [editWaterVolume, setEditWaterVolume] = useState('1');
+  const [editNotes, setEditNotes] = useState('');
+
+  // Поля новой записи в журнал
   const [newLogType, setNewLogType] = useState<EventType>('watering');
   const [newLogText, setNewLogText] = useState('');
+  const [newLogPhoto, setNewLogPhoto] = useState('');
   const [newLogDate, setNewLogDate] = useState(() => new Date().toISOString().slice(0, 16));
 
+  // Поля нового напоминания (обработки, подкормки, полив)
+  const [remType, setRemType] = useState<ReminderType>('spray');
+  const [remTitle, setRemTitle] = useState('');
+  const [remInterval, setRemInterval] = useState('5');
+  const [remCourseRuns, setRemCourseRuns] = useState<string>('3');
+
+  // Калькулятор удобрений
   const [calcName, setCalcName] = useState('');
   const [packDose, setPackDose] = useState('2');
   const [packUnit, setPackUnit] = useState<'мл' | 'г'>('мл');
   const [packWaterLiters, setPackWaterLiters] = useState('1');
-  const [myWaterAmount, setMyWaterAmount] = useState('750');
-  const [myWaterUnit, setMyWaterUnit] = useState<'мл' | 'л'>('мл');
+  const [myWaterAmount, setMyWaterAmount] = useState('1');
+  const [myWaterUnit, setMyWaterUnit] = useState<'мл' | 'л'>('л');
   const [selectedPlantsForCalc, setSelectedPlantsForCalc] = useState<string[]>([]);
+
+  // Скрытые input[type=file] для выбора фото из галереи телефона
+  const addPlantFileRef = useRef<HTMLInputElement | null>(null);
+  const editPlantFileRef = useRef<HTMLInputElement | null>(null);
+  const quickPhotoFileRef = useRef<HTMLInputElement | null>(null);
+  const logPhotoFileRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = (msg: string) => {
     setSnackbar(
@@ -183,6 +298,53 @@ export function App() {
         {msg}
       </Snackbar>
     );
+  };
+
+  // Загрузка выбранного файла из галереи в личный закрытый альбом «Цитрусинчик» пользователя ВК
+  const uploadFileToPersonalVkAlbum = async (
+    file: File,
+    caption = ''
+  ): Promise<string | null> => {
+    try {
+      setUploadingPhoto(true);
+      const compressedBase64 = await compressImageFile(file);
+
+      const urlParams = new URLSearchParams(window.location.search);
+      const appId = Number(urlParams.get('vk_app_id')) || VK_APP_ID;
+
+      const tokenRes = await bridge.send('VKWebAppGetAuthToken', {
+        app_id: appId,
+        scope: 'photos',
+      });
+
+      if (!tokenRes?.access_token) {
+        showToast('Не выдано разрешение на сохранение фото в альбом ВК');
+        return null;
+      }
+
+      const response = await fetch(`${BOT_API_URL}/api/upload-vk-photo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_token: tokenRes.access_token,
+          image_base64: compressedBase64,
+          caption,
+        }),
+      });
+
+      const data = await response.json();
+      if (!response.ok || !data.url) {
+        throw new Error(data.error || 'Ошибка загрузки фото');
+      }
+
+      return data.url as string;
+    } catch (err: any) {
+      console.error('Upload error:', err);
+      showToast(err?.message || 'Не удалось загрузить фото');
+      return null;
+    } finally {
+      setUploadingPhoto(false);
+    }
   };
 
   const verifyMembership = async (vkId: number) => {
@@ -233,7 +395,11 @@ export function App() {
           .select()
           .single();
 
-        const currentUser: ClubUser = savedUser || { ...userPayload, is_public: true };
+        const currentUser: ClubUser = savedUser || {
+          ...userPayload,
+          is_public: true,
+          notifications_enabled: false,
+        };
         setMe(currentUser);
 
         await loadMyPlants(currentUser.vk_id);
@@ -273,13 +439,22 @@ export function App() {
     if (data) setClubUsers(data);
   };
 
-  const loadLogsForPlant = async (plantId: string) => {
-    const { data } = await supabase
-      .from('care_logs')
-      .select('*')
-      .eq('plant_id', plantId)
-      .order('event_date', { ascending: false });
-    setPlantLogs(data || []);
+  const loadLogsAndRemindersForPlant = async (plantId: string) => {
+    const [{ data: logs }, { data: rems }] = await Promise.all([
+      supabase
+        .from('care_logs')
+        .select('*')
+        .eq('plant_id', plantId)
+        .order('event_date', { ascending: false }),
+      supabase
+        .from('plant_reminders')
+        .select('*')
+        .eq('plant_id', plantId)
+        .eq('is_active', true)
+        .order('next_due_date', { ascending: true }),
+    ]);
+    setPlantLogs(logs || []);
+    setPlantReminders(rems || []);
   };
 
   const openOtherUserProfile = async (vkId: number) => {
@@ -298,6 +473,7 @@ export function App() {
       .from('plants')
       .select('*')
       .eq('user_id', vkId)
+      .eq('is_archived', false)
       .order('created_at', { ascending: false });
 
     setViewingUser(user);
@@ -305,18 +481,52 @@ export function App() {
     setActiveStory('club');
   };
 
-  const handleQuickWater = async (e: React.MouseEvent, plant: Plant) => {
-    e.stopPropagation();
+  // Включение / выключение фоновых push-уведомлений ВК
+  const handleTogglePushNotifications = async () => {
+    if (!me) return;
+    if (!me.notifications_enabled) {
+      try {
+        const res = await bridge.send('VKWebAppAllowNotifications');
+        if (res?.result) {
+          await supabase
+            .from('users')
+            .update({ notifications_enabled: true })
+            .eq('vk_id', me.vk_id);
+          setMe({ ...me, notifications_enabled: true });
+          showToast('Push-уведомления включены! Будем напоминать в 10:00 МСК');
+        }
+      } catch {
+        showToast('Разрешите уведомления в настройках мини-приложения ВК');
+      }
+    } else {
+      await supabase
+        .from('users')
+        .update({ notifications_enabled: false })
+        .eq('vk_id', me.vk_id);
+      setMe({ ...me, notifications_enabled: false });
+      showToast('Push-уведомления отключены');
+    }
+  };
+
+  const handleQuickWater = async (
+    e: React.MouseEvent | null,
+    plant: Plant
+  ) => {
+    if (e) e.stopPropagation();
     if (!me) return;
     const now = new Date().toISOString();
 
-    await supabase.from('care_logs').insert({
-      plant_id: plant.id,
-      user_id: me.vk_id,
-      type: 'watering',
-      text: 'Полив',
-      event_date: now,
-    });
+    const { data: inserted } = await supabase
+      .from('care_logs')
+      .insert({
+        plant_id: plant.id,
+        user_id: me.vk_id,
+        type: 'watering',
+        text: 'Полив',
+        event_date: now,
+      })
+      .select()
+      .single();
 
     await supabase
       .from('plants')
@@ -326,11 +536,21 @@ export function App() {
     setMyPlants((prev) =>
       prev.map((p) => (p.id === plant.id ? { ...p, last_watered_at: now } : p))
     );
+    if (selectedPlant?.id === plant.id) {
+      setSelectedPlant({ ...selectedPlant, last_watered_at: now });
+      if (inserted) setPlantLogs((prev) => [inserted, ...prev]);
+    }
     showToast(`Отмечен полив: ${plant.name}`);
   };
 
   const handleAddPlant = async () => {
     if (!newPlantName.trim() || !me) return;
+    const photoToSave = newPlantPhoto.trim() || DEFAULT_PLANT_PHOTO;
+    const waterVol = parseFloat(newPlantWaterVolume.replace(',', '.')) || 1;
+    const potVol = newPlantPotVolume
+      ? parseFloat(newPlantPotVolume.replace(',', '.'))
+      : null;
+
     const { data } = await supabase
       .from('plants')
       .insert({
@@ -338,30 +558,180 @@ export function App() {
         name: newPlantName.trim(),
         species: newPlantSpecies.trim() || 'Цитрус',
         location: newPlantLocation.trim(),
-        photo_url: newPlantPhoto.trim() || DEFAULT_PLANT_PHOTO,
+        photo_url: photoToSave,
         has_cuttings: newPlantCuttings,
+        watering_interval: Number(newPlantWaterInterval),
+        pot_volume: potVol,
+        water_volume: waterVol,
+        notes: newPlantNotes.trim(),
+        is_archived: false,
       })
       .select()
       .single();
 
     if (data) {
       setMyPlants((prev) => [data, ...prev]);
+      if (newPlantPhoto.trim()) {
+        await supabase.from('care_logs').insert({
+          plant_id: data.id,
+          user_id: me.vk_id,
+          type: 'photo',
+          text: 'Первое фото растения',
+          photo_url: newPlantPhoto.trim(),
+          event_date: new Date().toISOString(),
+        });
+      }
     }
+
     setNewPlantName('');
     setNewPlantSpecies('');
     setNewPlantLocation('');
     setNewPlantPhoto('');
     setNewPlantCuttings(false);
+    setNewPlantWaterInterval(7);
+    setNewPlantPotVolume('');
+    setNewPlantWaterVolume('1');
+    setNewPlantNotes('');
     setActiveModal(null);
     showToast('Растение добавлено');
+  };
+
+  const openEditPlantModal = (plant: Plant) => {
+    setEditName(plant.name);
+    setEditSpecies(plant.species || '');
+    setEditLocation(plant.location || '');
+    setEditPhoto(plant.photo_url || '');
+    setEditCuttings(Boolean(plant.has_cuttings));
+    setEditWaterInterval(plant.watering_interval ?? 7);
+    setEditPotVolume(plant.pot_volume ? String(plant.pot_volume) : '');
+    setEditWaterVolume(plant.water_volume ? String(plant.water_volume) : '1');
+    setEditNotes(plant.notes || '');
+    setActiveModal('edit-plant');
+  };
+
+  const handleSavePlantEdit = async () => {
+    if (!selectedPlant || !editName.trim() || !me) return;
+    const potVol = editPotVolume
+      ? parseFloat(editPotVolume.replace(',', '.'))
+      : null;
+    const waterVol = parseFloat(editWaterVolume.replace(',', '.')) || 1;
+    const nextPhoto = editPhoto.trim() || DEFAULT_PLANT_PHOTO;
+    const photoChanged = nextPhoto !== selectedPlant.photo_url && editPhoto.trim() !== '';
+
+    const updates: Partial<Plant> = {
+      name: editName.trim(),
+      species: editSpecies.trim() || 'Цитрус',
+      location: editLocation.trim(),
+      photo_url: nextPhoto,
+      has_cuttings: editCuttings,
+      watering_interval: Number(editWaterInterval),
+      pot_volume: potVol,
+      water_volume: waterVol,
+      notes: editNotes.trim(),
+    };
+
+    const { error } = await supabase
+      .from('plants')
+      .update(updates)
+      .eq('id', selectedPlant.id);
+
+    if (error) {
+      showToast('Ошибка сохранения изменений');
+      return;
+    }
+
+    if (photoChanged) {
+      const { data: photoLog } = await supabase
+        .from('care_logs')
+        .insert({
+          plant_id: selectedPlant.id,
+          user_id: me.vk_id,
+          type: 'photo',
+          text: 'Обновлено фото растения',
+          photo_url: nextPhoto,
+          event_date: new Date().toISOString(),
+        })
+        .select()
+        .single();
+      if (photoLog) setPlantLogs((prev) => [photoLog, ...prev]);
+    }
+
+    const updatedPlant = { ...selectedPlant, ...updates };
+    setSelectedPlant(updatedPlant);
+    setMyPlants((prev) =>
+      prev.map((p) => (p.id === selectedPlant.id ? updatedPlant : p))
+    );
+    setActiveModal(null);
+    showToast('Карточка обновлена');
+  };
+
+  const handleToggleArchive = async (plant: Plant, archive: boolean) => {
+    const confirmMsg = archive
+      ? `Убрать «${plant.name}» в личный архив? Его сможете видеть только вы.`
+      : `Восстановить «${plant.name}» в основной список?`;
+    if (!window.confirm(confirmMsg)) return;
+
+    const { error } = await supabase
+      .from('plants')
+      .update({ is_archived: archive })
+      .eq('id', plant.id);
+
+    if (error) {
+      showToast('Не удалось обновить статус архива');
+      return;
+    }
+
+    setMyPlants((prev) =>
+      prev.map((p) => (p.id === plant.id ? { ...p, is_archived: archive } : p))
+    );
+    setSelectedPlant(null);
+    setActivePanel('list');
+    showToast(archive ? 'Убрано в личный архив' : 'Восстановлено из архива');
+  };
+
+  // Быстрая загрузка нового фото прямо из карточки растения
+  const handleQuickPhotoUpload = async (file: File) => {
+    if (!selectedPlant || !me) return;
+    const url = await uploadFileToPersonalVkAlbum(file, selectedPlant.name);
+    if (!url) return;
+
+    const now = new Date().toISOString();
+    await supabase
+      .from('plants')
+      .update({ photo_url: url })
+      .eq('id', selectedPlant.id);
+
+    const { data: inserted } = await supabase
+      .from('care_logs')
+      .insert({
+        plant_id: selectedPlant.id,
+        user_id: me.vk_id,
+        type: 'photo',
+        text: 'Новое фото',
+        photo_url: url,
+        event_date: now,
+      })
+      .select()
+      .single();
+
+    const updated = { ...selectedPlant, photo_url: url };
+    setSelectedPlant(updated);
+    setMyPlants((prev) =>
+      prev.map((p) => (p.id === selectedPlant.id ? updated : p))
+    );
+    if (inserted) setPlantLogs((prev) => [inserted, ...prev]);
+    showToast('Фото сохранено в ваш альбом ВК и карточку');
   };
 
   const handleAddLog = async () => {
     if (!selectedPlant || !me) return;
     const defaultTitles: Record<EventType, string> = {
       watering: 'Полив',
-      fertilizing: 'Подкормка / обработка',
+      fertilizing: 'Удобрение / подкормка',
+      spraying: 'Обработка / опрыскивание',
+      repotting: 'Пересадка',
       blooming: 'Начало цветения',
+      photo: 'Фотография',
       note: 'Заметка',
     };
     const finalText = newLogText.trim()
@@ -377,6 +747,7 @@ export function App() {
         user_id: me.vk_id,
         type: newLogType,
         text: finalText,
+        photo_url: newLogPhoto.trim() || null,
         event_date: isoDate,
       })
       .select()
@@ -389,6 +760,7 @@ export function App() {
     const updates: Partial<Plant> = {};
     if (newLogType === 'watering') updates.last_watered_at = isoDate;
     if (newLogType === 'blooming') updates.is_blooming = true;
+    if (newLogPhoto.trim()) updates.photo_url = newLogPhoto.trim();
 
     if (Object.keys(updates).length > 0) {
       await supabase.from('plants').update(updates).eq('id', selectedPlant.id);
@@ -399,6 +771,7 @@ export function App() {
     }
 
     setNewLogText('');
+    setNewLogPhoto('');
     setActiveModal(null);
     showToast('Запись добавлена в журнал');
   };
@@ -406,6 +779,122 @@ export function App() {
   const handleDeleteLog = async (logId: string) => {
     await supabase.from('care_logs').delete().eq('id', logId);
     setPlantLogs((prev) => prev.filter((l) => l.id !== logId));
+    showToast('Запись удалена');
+  };
+
+  // Добавление напоминания (обработки, подкормки, полив)
+  const handleAddReminder = async () => {
+    if (!selectedPlant || !me) return;
+    const interval = Math.max(1, parseInt(remInterval, 10) || 7);
+    const runs = remCourseRuns ? Math.max(1, parseInt(remCourseRuns, 10)) : null;
+
+    const defaultTitleMap: Record<ReminderType, string> = {
+      spray: 'Обработка от вредителей',
+      fertilize: 'Подкормка удобрением',
+      water: 'Полив растения',
+    };
+
+    const title = remTitle.trim() || defaultTitleMap[remType];
+    const nextDue = addDaysToToday(interval);
+
+    const { data, error } = await supabase
+      .from('plant_reminders')
+      .insert({
+        plant_id: selectedPlant.id,
+        user_id: me.vk_id,
+        type: remType,
+        title,
+        interval_days: interval,
+        remaining_runs: runs,
+        next_due_date: nextDue,
+        is_active: true,
+      })
+      .select()
+      .single();
+
+    if (error) {
+      showToast('Не удалось создать напоминание');
+      return;
+    }
+
+    if (data) setPlantReminders((prev) => [...prev, data]);
+    setRemTitle('');
+    setActiveModal(null);
+
+    if (!me.notifications_enabled) {
+      showToast('Напоминание добавлено! Включите 🔔 в шапке для пушей на телефон');
+    } else {
+      showToast(`Напоминание через ${interval} дн. создано`);
+    }
+  };
+
+  // Отметка выполнения напоминания (с авто-сдвигом даты или завершением курса обработок)
+  const handleCompleteReminder = async (rem: PlantReminder) => {
+    if (!selectedPlant || !me) return;
+    const now = new Date().toISOString();
+    const logTypeMap: Record<ReminderType, EventType> = {
+      spray: 'spraying',
+      fertilize: 'fertilizing',
+      water: 'watering',
+    };
+
+    const { data: logRow } = await supabase
+      .from('care_logs')
+      .insert({
+        plant_id: selectedPlant.id,
+        user_id: me.vk_id,
+        type: logTypeMap[rem.type],
+        text: `${rem.title} (по напоминанию)`,
+        event_date: now,
+      })
+      .select()
+      .single();
+
+    if (logRow) setPlantLogs((prev) => [logRow, ...prev]);
+
+    if (rem.type === 'water') {
+      await supabase
+        .from('plants')
+        .update({ last_watered_at: now })
+        .eq('id', selectedPlant.id);
+      setSelectedPlant({ ...selectedPlant, last_watered_at: now });
+      setMyPlants((prev) =>
+        prev.map((p) =>
+          p.id === selectedPlant.id ? { ...p, last_watered_at: now } : p
+        )
+      );
+    }
+
+    if (rem.remaining_runs !== null && rem.remaining_runs <= 1) {
+      await supabase
+        .from('plant_reminders')
+        .update({ is_active: false, remaining_runs: 0 })
+        .eq('id', rem.id);
+      setPlantReminders((prev) => prev.filter((r) => r.id !== rem.id));
+      showToast('Курс обработок завершён и записан в журнал!');
+    } else {
+      const nextDate = addDaysToToday(rem.interval_days);
+      const nextRuns =
+        rem.remaining_runs !== null ? rem.remaining_runs - 1 : null;
+      await supabase
+        .from('plant_reminders')
+        .update({ next_due_date: nextDate, remaining_runs: nextRuns })
+        .eq('id', rem.id);
+      setPlantReminders((prev) =>
+        prev.map((r) =>
+          r.id === rem.id
+            ? { ...r, next_due_date: nextDate, remaining_runs: nextRuns }
+            : r
+        )
+      );
+      showToast(`Выполнено! Следующее напоминание: ${nextDate}`);
+    }
+  };
+
+  const handleDeleteReminder = async (remId: number) => {
+    await supabase.from('plant_reminders').delete().eq('id', remId);
+    setPlantReminders((prev) => prev.filter((r) => r.id !== remId));
+    showToast('Напоминание удалено');
   };
 
   const handleTogglePrivacy = async (checked: boolean) => {
@@ -431,6 +920,20 @@ export function App() {
     showToast('Сводка скопирована! Вставьте её в общий чат ВК');
   };
 
+  // Открытие калькулятора напрямую из карточки растения
+  const openCalculatorForPlant = (plant: Plant) => {
+    const vol = plant.water_volume && plant.water_volume > 0 ? plant.water_volume : 1;
+    if (vol < 1) {
+      setMyWaterAmount(String(Math.round(vol * 1000)));
+      setMyWaterUnit('мл');
+    } else {
+      setMyWaterAmount(String(vol));
+      setMyWaterUnit('л');
+    }
+    setSelectedPlantsForCalc([plant.id]);
+    setActiveStory('calculator');
+  };
+
   const calcResult = useMemo(() => {
     const dose = parseFloat(packDose.replace(',', '.')) || 0;
     const packL = parseFloat(packWaterLiters.replace(',', '.')) || 1;
@@ -444,33 +947,73 @@ export function App() {
     if (selectedPlantsForCalc.length === 0 || !me) return;
     const now = new Date().toISOString();
     const prepTitle = calcName.trim() || 'Удобрение';
-    const text = `Подкормка / обработка: ${prepTitle} (${calcResult} ${packUnit} на ${myWaterAmount} ${myWaterUnit})`;
+    const text = `Удобрение: ${prepTitle} (${calcResult} ${packUnit} на ${myWaterAmount} ${myWaterUnit})`;
 
     const rows = selectedPlantsForCalc.map((pid) => ({
       plant_id: pid,
       user_id: me.vk_id,
-      type: 'fertilizing',
+      type: 'fertilizing' as EventType,
       text,
       event_date: now,
     }));
 
-    await supabase.from('care_logs').insert(rows);
+    const { data: inserted } = await supabase
+      .from('care_logs')
+      .insert(rows)
+      .select();
+
+    if (inserted && selectedPlant) {
+      const forCurrent = inserted.filter((r) => r.plant_id === selectedPlant.id);
+      if (forCurrent.length > 0) {
+        setPlantLogs((prev) => [...forCurrent, ...prev]);
+      }
+    }
+
     setSelectedPlantsForCalc([]);
     setActiveModal(null);
     showToast(`Записано в журнал (${rows.length} раст.)`);
   };
 
+  const activeNonArchivedPlants = useMemo(
+    () => myPlants.filter((p) => !p.is_archived),
+    [myPlants]
+  );
+
+  const archivedPlants = useMemo(
+    () => myPlants.filter((p) => Boolean(p.is_archived)),
+    [myPlants]
+  );
+
+  const dryPlantsCount = useMemo(() => {
+    return activeNonArchivedPlants.filter((p) => {
+      const interval = p.watering_interval ?? 7;
+      if (interval <= 0) return false;
+      if (!p.last_watered_at) return true;
+      return (Date.now() - new Date(p.last_watered_at).getTime()) / 86400000 >= interval;
+    }).length;
+  }, [activeNonArchivedPlants]);
+
   const filteredPlants = useMemo(() => {
     return myPlants.filter((p) => {
+      const isArchived = Boolean(p.is_archived);
+      if (plantFilter === 'archived') {
+        if (!isArchived) return false;
+      } else {
+        if (isArchived) return false;
+      }
+
       const matchesSearch =
         p.name.toLowerCase().includes(plantSearch.toLowerCase()) ||
         p.location.toLowerCase().includes(plantSearch.toLowerCase()) ||
         p.species.toLowerCase().includes(plantSearch.toLowerCase());
       if (!matchesSearch) return false;
+
       if (plantFilter === 'blooming') return p.is_blooming;
       if (plantFilter === 'dry') {
+        const interval = p.watering_interval ?? 7;
+        if (interval <= 0) return false;
         if (!p.last_watered_at) return true;
-        return (Date.now() - new Date(p.last_watered_at).getTime()) / 86400000 >= 7;
+        return (Date.now() - new Date(p.last_watered_at).getTime()) / 86400000 >= interval;
       }
       return true;
     });
@@ -482,6 +1025,34 @@ export function App() {
       .filter((l) => l.text.toLowerCase().includes(logSearch.toLowerCase()));
   }, [plantLogs, logTypeFilter, logSearch]);
 
+  const allPlantPhotos = useMemo(() => {
+    const urls: string[] = [];
+    if (selectedPlant?.photo_url && selectedPlant.photo_url !== DEFAULT_PLANT_PHOTO) {
+      urls.push(selectedPlant.photo_url);
+    }
+    for (const l of plantLogs) {
+      if (l.photo_url && !urls.includes(l.photo_url)) {
+        urls.push(l.photo_url);
+      }
+    }
+    if (urls.length === 0 && selectedPlant?.photo_url) {
+      urls.push(selectedPlant.photo_url);
+    }
+    return urls;
+  }, [selectedPlant, plantLogs]);
+
+  const openFullScreenPhoto = (startIndex = 0) => {
+    if (allPlantPhotos.length === 0) return;
+    bridge
+      .send('VKWebAppShowImages', {
+        images: allPlantPhotos,
+        start_index: startIndex,
+      })
+      .catch(() => {
+        window.open(allPlantPhotos[startIndex], '_blank');
+      });
+  };
+
   const filteredClubUsers = useMemo(() => {
     return clubUsers.filter((u) =>
       `${u.first_name} ${u.last_name}`.toLowerCase().includes(clubSearch.toLowerCase())
@@ -490,24 +1061,28 @@ export function App() {
 
   const renderLogIcon = (type: EventType) => {
     const map: Record<EventType, { bg: string; icon: React.ReactNode }> = {
-      watering: { bg: '#E8F4FD', icon: <Droplets size={22} color="#2D81E0" /> },
-      fertilizing: { bg: '#F3E8FD', icon: <SprayCan size={22} color="#8B5CF6" /> },
-      blooming: { bg: '#FCE7F3', icon: <Flower2 size={22} color="#EC4899" /> },
-      note: { bg: '#ECFDF5', icon: <PenLine size={22} color="#10B981" /> },
+      watering: { bg: '#E8F4FD', icon: <Droplets size={20} color="#2D81E0" /> },
+      fertilizing: { bg: '#FEF3C7', icon: <Sprout size={20} color="#D97706" /> },
+      spraying: { bg: '#F3E8FD', icon: <SprayCan size={20} color="#8B5CF6" /> },
+      repotting: { bg: '#ECFDF5', icon: <Archive size={20} color="#059669" /> },
+      blooming: { bg: '#FCE7F3', icon: <Flower2 size={20} color="#EC4899" /> },
+      photo: { bg: '#E0F2FE', icon: <Camera size={20} color="#0284C7" /> },
+      note: { bg: '#F3F4F6', icon: <FileText size={20} color="#4B5563" /> },
     };
+    const item = map[type] || map.note;
     return (
       <div
         style={{
-          width: 44,
-          height: 44,
+          width: 42,
+          height: 42,
           borderRadius: '50%',
-          backgroundColor: map[type].bg,
+          backgroundColor: item.bg,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
         }}
       >
-        {map[type].icon}
+        {item.icon}
       </div>
     );
   };
@@ -587,6 +1162,7 @@ export function App() {
 
   const modal = (
     <ModalRoot activeModal={activeModal} onClose={() => setActiveModal(null)}>
+      {/* Добавление растения */}
       <ModalPage
         id="add-plant"
         onClose={() => setActiveModal(null)}
@@ -602,30 +1178,103 @@ export function App() {
         <Group>
           <FormItem top="Название / Сорт *">
             <Input
-              placeholder="Например: Апельсин Гамлин"
+              placeholder="Например: Кумкват Обовато"
               value={newPlantName}
               onChange={(e) => setNewPlantName(e.target.value)}
             />
           </FormItem>
-          <FormItem top="Вид">
+          <FormItem top="Вид / Подвой">
             <Input
-              placeholder="Лимон, Апельсин, Бергамот..."
+              placeholder="Лимон, Кумкват на цитранже..."
               value={newPlantSpecies}
               onChange={(e) => setNewPlantSpecies(e.target.value)}
             />
           </FormItem>
           <FormItem top="Местоположение">
             <Input
-              placeholder="Спальня, Балкон, Подоконник"
+              placeholder="Спальня, Лоджия, Подоконник"
               value={newPlantLocation}
               onChange={(e) => setNewPlantLocation(e.target.value)}
             />
           </FormItem>
-          <FormItem top="Ссылка на фото (необязательно)">
-            <Input
-              placeholder="https://..."
-              value={newPlantPhoto}
-              onChange={(e) => setNewPlantPhoto(e.target.value)}
+          <FormItem top="Фото из галереи (сохранится в ваш закрытый альбом ВК)">
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <Button
+                mode="secondary"
+                before={<Camera size={16} />}
+                loading={uploadingPhoto}
+                onClick={() => addPlantFileRef.current?.click()}
+              >
+                {newPlantPhoto ? 'Заменить фото' : 'Выбрать из галереи'}
+              </Button>
+              {newPlantPhoto && (
+                <img
+                  src={newPlantPhoto}
+                  alt="preview"
+                  style={{ width: 40, height: 40, borderRadius: 8, objectFit: 'cover' }}
+                />
+              )}
+            </div>
+          </FormItem>
+          <FormItem top="Интервал полива (дней)">
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+              {[
+                { label: 'По просушке', val: 0 },
+                { label: '3 дн.', val: 3 },
+                { label: '5 дн.', val: 5 },
+                { label: '7 дн.', val: 7 },
+                { label: '10 дн.', val: 10 },
+                { label: '14 дн.', val: 14 },
+              ].map((opt) => (
+                <Button
+                  key={opt.val}
+                  size="s"
+                  mode={newPlantWaterInterval === opt.val ? 'primary' : 'secondary'}
+                  onClick={() => setNewPlantWaterInterval(opt.val)}
+                >
+                  {opt.label}
+                </Button>
+              ))}
+            </div>
+            {newPlantWaterInterval > 0 && (
+              <Input
+                type="number"
+                value={String(newPlantWaterInterval)}
+                onChange={(e) =>
+                  setNewPlantWaterInterval(Math.max(1, parseInt(e.target.value, 10) || 1))
+                }
+              />
+            )}
+          </FormItem>
+          <Div style={{ display: 'flex', gap: 10, paddingTop: 0 }}>
+            <div style={{ flex: 1 }}>
+              <Caption level="1" style={{ marginBottom: 6, color: '#6D7885' }}>
+                Горшок (л)
+              </Caption>
+              <Input
+                type="number"
+                placeholder="8"
+                value={newPlantPotVolume}
+                onChange={(e) => setNewPlantPotVolume(e.target.value)}
+              />
+            </div>
+            <div style={{ flex: 1 }}>
+              <Caption level="1" style={{ marginBottom: 6, color: '#6D7885' }}>
+                Воды на полив (л)
+              </Caption>
+              <Input
+                type="number"
+                placeholder="1.5"
+                value={newPlantWaterVolume}
+                onChange={(e) => setNewPlantWaterVolume(e.target.value)}
+              />
+            </div>
+          </Div>
+          <FormItem top="Заметки об уходе">
+            <Textarea
+              placeholder="Подвой, грунт, особенности полива..."
+              value={newPlantNotes}
+              onChange={(e) => setNewPlantNotes(e.target.value)}
             />
           </FormItem>
           <Checkbox
@@ -637,6 +1286,125 @@ export function App() {
         </Group>
       </ModalPage>
 
+      {/* Редактирование карточки растения */}
+      <ModalPage
+        id="edit-plant"
+        onClose={() => setActiveModal(null)}
+        header={
+          <ModalPageHeader
+            before={<PanelHeaderClose onClick={() => setActiveModal(null)} />}
+            after={<PanelHeaderSubmit onClick={handleSavePlantEdit} />}
+          >
+            Редактировать
+          </ModalPageHeader>
+        }
+      >
+        <Group>
+          <FormItem top="Название / Сорт *">
+            <Input
+              value={editName}
+              onChange={(e) => setEditName(e.target.value)}
+            />
+          </FormItem>
+          <FormItem top="Вид / Подвой">
+            <Input
+              value={editSpecies}
+              onChange={(e) => setEditSpecies(e.target.value)}
+            />
+          </FormItem>
+          <FormItem top="Местоположение">
+            <Input
+              value={editLocation}
+              onChange={(e) => setEditLocation(e.target.value)}
+            />
+          </FormItem>
+          <FormItem top="Обновить главное фото">
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <Button
+                mode="secondary"
+                before={<Camera size={16} />}
+                loading={uploadingPhoto}
+                onClick={() => editPlantFileRef.current?.click()}
+              >
+                Выбрать новое фото
+              </Button>
+              {editPhoto && (
+                <img
+                  src={editPhoto}
+                  alt="preview"
+                  style={{ width: 40, height: 40, borderRadius: 8, objectFit: 'cover' }}
+                />
+              )}
+            </div>
+          </FormItem>
+          <FormItem top="Интервал полива (дней)">
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+              {[
+                { label: 'По просушке', val: 0 },
+                { label: '3 дн.', val: 3 },
+                { label: '5 дн.', val: 5 },
+                { label: '7 дн.', val: 7 },
+                { label: '10 дн.', val: 10 },
+                { label: '14 дн.', val: 14 },
+              ].map((opt) => (
+                <Button
+                  key={opt.val}
+                  size="s"
+                  mode={editWaterInterval === opt.val ? 'primary' : 'secondary'}
+                  onClick={() => setEditWaterInterval(opt.val)}
+                >
+                  {opt.label}
+                </Button>
+              ))}
+            </div>
+            {editWaterInterval > 0 && (
+              <Input
+                type="number"
+                value={String(editWaterInterval)}
+                onChange={(e) =>
+                  setEditWaterInterval(Math.max(1, parseInt(e.target.value, 10) || 1))
+                }
+              />
+            )}
+          </FormItem>
+          <Div style={{ display: 'flex', gap: 10, paddingTop: 0 }}>
+            <div style={{ flex: 1 }}>
+              <Caption level="1" style={{ marginBottom: 6, color: '#6D7885' }}>
+                Горшок (л)
+              </Caption>
+              <Input
+                type="number"
+                value={editPotVolume}
+                onChange={(e) => setEditPotVolume(e.target.value)}
+              />
+            </div>
+            <div style={{ flex: 1 }}>
+              <Caption level="1" style={{ marginBottom: 6, color: '#6D7885' }}>
+                Воды на полив (л)
+              </Caption>
+              <Input
+                type="number"
+                value={editWaterVolume}
+                onChange={(e) => setEditWaterVolume(e.target.value)}
+              />
+            </div>
+          </Div>
+          <FormItem top="Заметки">
+            <Textarea
+              value={editNotes}
+              onChange={(e) => setEditNotes(e.target.value)}
+            />
+          </FormItem>
+          <Checkbox
+            checked={editCuttings}
+            onChange={(e) => setEditCuttings(e.target.checked)}
+          >
+            Есть черенки на обмен / продажу
+          </Checkbox>
+        </Group>
+      </ModalPage>
+
+      {/* Запись в журнал */}
       <ModalPage
         id="add-log"
         onClose={() => setActiveModal(null)}
@@ -656,8 +1424,11 @@ export function App() {
               onChange={(e) => setNewLogType(e.target.value as EventType)}
               options={[
                 { label: '💧 Полив', value: 'watering' },
-                { label: '🧪 Подкормка / Опрыскивание', value: 'fertilizing' },
+                { label: '🧪 Удобрение / подкормка', value: 'fertilizing' },
+                { label: '🧴 Обработка / опрыскивание', value: 'spraying' },
+                { label: '🪴 Пересадка', value: 'repotting' },
                 { label: '🌸 Начало цветения', value: 'blooming' },
+                { label: '📷 Фотография', value: 'photo' },
                 { label: '📝 Заметка', value: 'note' },
               ]}
             />
@@ -671,14 +1442,100 @@ export function App() {
           </FormItem>
           <FormItem top="Препарат / Комментарий">
             <Textarea
-              placeholder="Например: плантафол 5.15.45 или появилось 4 бутона"
+              placeholder="Например: Фитоверм 2 мл/л или Плантафол 5.15.45"
               value={newLogText}
               onChange={(e) => setNewLogText(e.target.value)}
+            />
+          </FormItem>
+          <FormItem top="Прикрепить фото (необязательно)">
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <Button
+                mode="secondary"
+                before={<Camera size={16} />}
+                loading={uploadingPhoto}
+                onClick={() => logPhotoFileRef.current?.click()}
+              >
+                {newLogPhoto ? 'Фото прикреплено' : 'Добавить фото'}
+              </Button>
+              {newLogPhoto && (
+                <img
+                  src={newLogPhoto}
+                  alt="log"
+                  style={{ width: 40, height: 40, borderRadius: 8, objectFit: 'cover' }}
+                />
+              )}
+            </div>
+          </FormItem>
+        </Group>
+      </ModalPage>
+
+      {/* Создание напоминания (обработки, подкормки, полив) */}
+      <ModalPage
+        id="add-reminder"
+        onClose={() => setActiveModal(null)}
+        header={
+          <ModalPageHeader
+            before={<PanelHeaderClose onClick={() => setActiveModal(null)} />}
+            after={<PanelHeaderSubmit onClick={handleAddReminder} />}
+          >
+            Новое напоминание
+          </ModalPageHeader>
+        }
+      >
+        <Group>
+          <FormItem top="Категория">
+            <Select
+              value={remType}
+              onChange={(e) => setRemType(e.target.value as ReminderType)}
+              options={[
+                { label: '🧴 Обработка от вредителей / болезней', value: 'spray' },
+                { label: '🧪 Подкормка удобрением', value: 'fertilize' },
+                { label: '💧 Полив', value: 'water' },
+              ]}
+            />
+          </FormItem>
+          <FormItem top="Препарат или название">
+            <Input
+              placeholder="Например: Обработка Фитовермом или Осмокот"
+              value={remTitle}
+              onChange={(e) => setRemTitle(e.target.value)}
+            />
+          </FormItem>
+          <FormItem top="Повторять каждые (дней)">
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+              {['3', '5', '7', '10', '14'].map((d) => (
+                <Button
+                  key={d}
+                  size="s"
+                  mode={remInterval === d ? 'primary' : 'secondary'}
+                  onClick={() => setRemInterval(d)}
+                >
+                  {d} дн.
+                </Button>
+              ))}
+            </div>
+            <Input
+              type="number"
+              value={remInterval}
+              onChange={(e) => setRemInterval(e.target.value)}
+            />
+          </FormItem>
+          <FormItem top="Режим повтора">
+            <Select
+              value={remCourseRuns}
+              onChange={(e) => setRemCourseRuns(e.target.value)}
+              options={[
+                { label: 'Курс из 2 обработок', value: '2' },
+                { label: 'Курс из 3 обработок', value: '3' },
+                { label: 'Курс из 4 обработок', value: '4' },
+                { label: 'Повторять постоянно', value: '' },
+              ]}
             />
           </FormItem>
         </Group>
       </ModalPage>
 
+      {/* Выбор растений для записи расчёта из калькулятора */}
       <ModalPage
         id="save-calc"
         onClose={() => setActiveModal(null)}
@@ -692,7 +1549,7 @@ export function App() {
         }
       >
         <Group header={<Header>Отметить подкормку для:</Header>}>
-          {myPlants.map((plant) => (
+          {activeNonArchivedPlants.map((plant) => (
             <Checkbox
               key={plant.id}
               checked={selectedPlantsForCalc.includes(plant.id)}
@@ -700,7 +1557,9 @@ export function App() {
                 if (e.target.checked) {
                   setSelectedPlantsForCalc((prev) => [...prev, plant.id]);
                 } else {
-                  setSelectedPlantsForCalc((prev) => prev.filter((id) => id !== plant.id));
+                  setSelectedPlantsForCalc((prev) =>
+                    prev.filter((id) => id !== plant.id)
+                  );
                 }
               }}
             >
@@ -712,199 +1571,646 @@ export function App() {
     </ModalRoot>
   );
 
-  const renderPlantDetailPanel = (onBack: () => void) => (
-    <Panel id="detail">
-      <PanelHeader before={<PanelHeaderBack onClick={onBack} />}>
-        {selectedPlant?.name || 'Растение'}
-      </PanelHeader>
+  const renderPlantDetailPanel = (onBack: () => void) => {
+    const lastFert = plantLogs.find((l) => l.type === 'fertilizing');
+    const lastSpray = plantLogs.find((l) => l.type === 'spraying');
+    const lastRepot = plantLogs.find((l) => l.type === 'repotting');
+    const lastPhotoLog = plantLogs.find((l) => l.type === 'photo');
 
-      {selectedPlant && (
-        <>
-          <Group>
-            <Div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-              <Avatar size={80} src={selectedPlant.photo_url || DEFAULT_PLANT_PHOTO} />
-              <div style={{ flex: 1 }}>
-                <Title level="2" weight="2">
-                  {selectedPlant.name}
-                </Title>
-                <Text style={{ color: '#818C99', marginTop: 2 }}>
-                  {selectedPlant.species}
-                  {selectedPlant.location ? ` • ${selectedPlant.location}` : ''}
-                </Text>
-                {selectedPlant.has_cuttings && (
-                  <div style={{ marginTop: 4 }}>
-                    <Badge mode="prominent">Есть черенки</Badge>
-                  </div>
-                )}
+    return (
+      <Panel id="detail">
+        <PanelHeader
+          before={<PanelHeaderBack onClick={onBack} />}
+          after={
+            !isReadOnlyView &&
+            selectedPlant && (
+              <Button
+                size="s"
+                mode="tertiary"
+                before={<PenLine size={18} />}
+                onClick={() => openEditPlantModal(selectedPlant)}
+              />
+            )
+          }
+        >
+          {selectedPlant?.name || 'Растение'}
+        </PanelHeader>
 
-                {!isReadOnlyView && (
-                  <div style={{ display: 'flex', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
-                    <Button
-                      size="s"
-                      mode={selectedPlant.is_blooming ? 'primary' : 'secondary'}
-                      onClick={async () => {
-                        const next = !selectedPlant.is_blooming;
-                        await supabase
-                          .from('plants')
-                          .update({ is_blooming: next })
-                          .eq('id', selectedPlant.id);
-                        setSelectedPlant({ ...selectedPlant, is_blooming: next });
-                        setMyPlants((prev) =>
-                          prev.map((p) =>
-                            p.id === selectedPlant.id ? { ...p, is_blooming: next } : p
-                          )
-                        );
+        {selectedPlant && (
+          <>
+            <Group>
+              {/* Большое кликабельное фото на всю ширину карточки */}
+              <Div style={{ paddingBottom: 8 }}>
+                <div
+                  onClick={() => openFullScreenPhoto(0)}
+                  style={{
+                    position: 'relative',
+                    width: '100%',
+                    height: 220,
+                    borderRadius: 14,
+                    overflow: 'hidden',
+                    cursor: 'pointer',
+                    backgroundColor: '#F2F3F5',
+                  }}
+                >
+                  <img
+                    src={selectedPlant.photo_url || DEFAULT_PLANT_PHOTO}
+                    alt={selectedPlant.name}
+                    style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                  />
+                  {!isReadOnlyView && (
+                    <div
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        quickPhotoFileRef.current?.click();
+                      }}
+                      style={{
+                        position: 'absolute',
+                        right: 12,
+                        bottom: 12,
+                        backgroundColor: 'rgba(0, 0, 0, 0.65)',
+                        color: '#fff',
+                        padding: '6px 12px',
+                        borderRadius: 20,
+                        fontSize: 13,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
                       }}
                     >
-                      {selectedPlant.is_blooming ? '🌸 Цветёт' : 'Отметить цветение'}
-                    </Button>
-                    <Button
-                      size="s"
-                      mode="outline"
-                      before={<Copy size={14} />}
-                      onClick={handleCopySummaryForChat}
-                    >
-                      Для чата
-                    </Button>
-                  </div>
-                )}
-              </div>
-            </Div>
-
-            <Tabs>
-              <TabsItem
-                selected={detailTab === 'journal'}
-                onClick={() => setDetailTab('journal')}
-              >
-                Журнал
-              </TabsItem>
-              <TabsItem
-                selected={detailTab === 'info'}
-                onClick={() => setDetailTab('info')}
-              >
-                Сводка
-              </TabsItem>
-            </Tabs>
-          </Group>
-
-          {detailTab === 'journal' ? (
-            <Group>
-              <Div style={{ display: 'flex', gap: 8, alignItems: 'center', paddingBottom: 0 }}>
-                <div style={{ flex: 1 }}>
-                  <Input
-                    before={<SearchIcon size={16} color="#818C99" />}
-                    placeholder="Поиск в журнале..."
-                    value={logSearch}
-                    onChange={(e) => setLogSearch(e.target.value)}
-                  />
+                      <Camera size={15} />
+                      {uploadingPhoto ? 'Загрузка...' : 'Обновить фото'}
+                    </div>
+                  )}
                 </div>
-                {!isReadOnlyView && (
-                  <Button
-                    size="m"
-                    mode="outline"
-                    after={<PenLine size={16} />}
-                    onClick={() => {
-                      setNewLogDate(new Date().toISOString().slice(0, 16));
-                      setActiveModal('add-log');
-                    }}
-                  >
-                    Написать
-                  </Button>
-                )}
+
+                <div style={{ marginTop: 12 }}>
+                  <Title level="2" weight="2">
+                    {selectedPlant.name}
+                  </Title>
+                  <Text style={{ color: '#818C99', marginTop: 2 }}>
+                    {selectedPlant.species}
+                    {selectedPlant.location ? ` • ${selectedPlant.location}` : ''}
+                    {selectedPlant.pot_volume ? ` • Горшок ${selectedPlant.pot_volume} л` : ''}
+                  </Text>
+                  <Caption level="1" style={{ color: '#6D7885', marginTop: 4 }}>
+                    {(selectedPlant.watering_interval ?? 7) > 0
+                      ? `График полива: раз в ${selectedPlant.watering_interval ?? 7} дн.`
+                      : 'График полива: по просушке грунта'}
+                    {selectedPlant.water_volume ? ` • ~${selectedPlant.water_volume} л на полив` : ''}
+                  </Caption>
+                  {selectedPlant.has_cuttings && (
+                    <div style={{ marginTop: 6 }}>
+                      <Badge mode="prominent">Есть черенки</Badge>
+                    </div>
+                  )}
+
+                  {!isReadOnlyView && (
+                    <div style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+                      <Button
+                        size="s"
+                        mode={selectedPlant.is_blooming ? 'primary' : 'secondary'}
+                        onClick={async () => {
+                          const next = !selectedPlant.is_blooming;
+                          await supabase
+                            .from('plants')
+                            .update({ is_blooming: next })
+                            .eq('id', selectedPlant.id);
+                          setSelectedPlant({ ...selectedPlant, is_blooming: next });
+                          setMyPlants((prev) =>
+                            prev.map((p) =>
+                              p.id === selectedPlant.id ? { ...p, is_blooming: next } : p
+                            )
+                          );
+                        }}
+                      >
+                        {selectedPlant.is_blooming ? '🌸 Цветёт' : 'Отметить цветение'}
+                      </Button>
+                      <Button
+                        size="s"
+                        mode="outline"
+                        before={<Copy size={14} />}
+                        onClick={handleCopySummaryForChat}
+                      >
+                        Для чата
+                      </Button>
+                    </div>
+                  )}
+                </div>
               </Div>
 
-              <SubnavigationBar>
-                <SubnavigationButton
-                  selected={logTypeFilter === 'all'}
-                  onClick={() => setLogTypeFilter('all')}
+              <Tabs>
+                <TabsItem
+                  selected={detailTab === 'care'}
+                  onClick={() => setDetailTab('care')}
                 >
-                  Все
-                </SubnavigationButton>
-                <SubnavigationButton
-                  selected={logTypeFilter === 'watering'}
-                  onClick={() => setLogTypeFilter('watering')}
+                  Забота
+                </TabsItem>
+                <TabsItem
+                  selected={detailTab === 'journal'}
+                  onClick={() => setDetailTab('journal')}
                 >
-                  Полив
-                </SubnavigationButton>
-                <SubnavigationButton
-                  selected={logTypeFilter === 'fertilizing'}
-                  onClick={() => setLogTypeFilter('fertilizing')}
+                  Журнал
+                </TabsItem>
+                <TabsItem
+                  selected={detailTab === 'photos'}
+                  onClick={() => setDetailTab('photos')}
                 >
-                  Подкормки
-                </SubnavigationButton>
-                <SubnavigationButton
-                  selected={logTypeFilter === 'blooming'}
-                  onClick={() => setLogTypeFilter('blooming')}
-                >
-                  Цветение
-                </SubnavigationButton>
-              </SubnavigationBar>
+                  Фото ({allPlantPhotos.length})
+                </TabsItem>
+              </Tabs>
+            </Group>
 
-              {filteredLogs.length === 0 ? (
-                <Div style={{ textAlign: 'center', color: '#818C99', padding: 24 }}>
-                  Записей пока нет
-                </Div>
-              ) : (
-                filteredLogs.map((log) => {
-                  const { dateStr, timeStr } = formatLogDate(log.event_date);
-                  return (
-                    <SimpleCell
-                      key={log.id}
-                      before={renderLogIcon(log.type)}
-                      subtitle={`${log.text} в ${timeStr}`}
-                      after={
+            {/* ВКЛАДКА 1: ЗАБОТА */}
+            {detailTab === 'care' && (
+              <>
+                <Group>
+                  <Div>
+                    <Card mode="tint" style={{ padding: 14 }}>
+                      <Text style={{ marginBottom: 4 }}>
+                        <b>Полив:</b> {formatDaysAgo(selectedPlant.last_watered_at, '')}
+                      </Text>
+                      <Text style={{ marginBottom: 4 }}>
+                        <b>Удобрение:</b> {formatDaysAgo(lastFert?.event_date, '')}
+                      </Text>
+                      <Text style={{ marginBottom: 4 }}>
+                        <b>Обработка:</b> {formatDaysAgo(lastSpray?.event_date, '')}
+                      </Text>
+                      <Text style={{ marginBottom: 4 }}>
+                        <b>Пересадка:</b> {formatDaysAgo(lastRepot?.event_date, '')}
+                      </Text>
+                      <Text>
+                        <b>Фото:</b> {formatDaysAgo(lastPhotoLog?.event_date, '')}
+                      </Text>
+                    </Card>
+                  </Div>
+
+                  {!isReadOnlyView && (
+                    <>
+                      <Header>Добавление записи</Header>
+                      <Div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(4, 1fr)',
+                          gap: 8,
+                          textAlign: 'center',
+                          paddingTop: 4,
+                        }}
+                      >
+                        <div
+                          onClick={() => handleQuickWater(null, selectedPlant)}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          <div
+                            style={{
+                              width: 56,
+                              height: 56,
+                              borderRadius: '50%',
+                              backgroundColor: '#E8F4FD',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              margin: '0 auto 6px',
+                            }}
+                          >
+                            <Droplets size={26} color="#2D81E0" />
+                          </div>
+                          <Caption level="1">Полив</Caption>
+                        </div>
+
+                        <div
+                          onClick={() => {
+                            setNewLogType('spraying');
+                            setNewLogDate(new Date().toISOString().slice(0, 16));
+                            setActiveModal('add-log');
+                          }}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          <div
+                            style={{
+                              width: 56,
+                              height: 56,
+                              borderRadius: '50%',
+                              backgroundColor: '#F3E8FD',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              margin: '0 auto 6px',
+                            }}
+                          >
+                            <SprayCan size={26} color="#8B5CF6" />
+                          </div>
+                          <Caption level="1">Обработка</Caption>
+                        </div>
+
+                        <div
+                          onClick={() => openCalculatorForPlant(selectedPlant)}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          <div
+                            style={{
+                              width: 56,
+                              height: 56,
+                              borderRadius: '50%',
+                              backgroundColor: '#FEF3C7',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              margin: '0 auto 6px',
+                            }}
+                          >
+                            <Calculator size={26} color="#D97706" />
+                          </div>
+                          <Caption level="1">Удобрение</Caption>
+                        </div>
+
+                        <div
+                          onClick={() => quickPhotoFileRef.current?.click()}
+                          style={{ cursor: 'pointer' }}
+                        >
+                          <div
+                            style={{
+                              width: 56,
+                              height: 56,
+                              borderRadius: '50%',
+                              backgroundColor: '#ECFDF5',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              margin: '0 auto 6px',
+                            }}
+                          >
+                            <Camera size={26} color="#10B981" />
+                          </div>
+                          <Caption level="1">Новое фото</Caption>
+                        </div>
+                      </Div>
+                    </>
+                  )}
+                </Group>
+
+                {/* Блок Напоминания (обработки от вредителей, подкормки, полив) */}
+                {!isReadOnlyView && (
+                  <Group
+                    header={
+                      <Header
+                        aside={
+                          <Button
+                            size="s"
+                            mode="primary"
+                            onClick={() => {
+                              setRemType('spray');
+                              setRemInterval('5');
+                              setRemCourseRuns('3');
+                              setActiveModal('add-reminder');
+                            }}
+                          >
+                            Добавить
+                          </Button>
+                        }
+                      >
+                        Напоминания
+                      </Header>
+                    }
+                  >
+                    {plantReminders.length === 0 ? (
+                      <Div style={{ color: '#818C99', paddingTop: 4 }}>
+                        Нет активных напоминаний. Можно задать курс обработок от вредителей или график подкормок.
+                      </Div>
+                    ) : (
+                      plantReminders.map((rem) => (
+                        <SimpleCell
+                          key={rem.id}
+                          before={<Clock size={20} color="#2D81E0" />}
+                          subtitle={`Следующее: ${rem.next_due_date} (раз в ${rem.interval_days} дн.)${
+                            rem.remaining_runs ? ` • осталось: ${rem.remaining_runs}` : ''
+                          }`}
+                          after={
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <Button
+                                size="s"
+                                mode="primary"
+                                onClick={() => handleCompleteReminder(rem)}
+                              >
+                                <Check size={16} />
+                              </Button>
+                              <Button
+                                size="s"
+                                mode="tertiary"
+                                onClick={() => handleDeleteReminder(rem.id)}
+                              >
+                                <Trash2 size={16} color="#99A2AD" />
+                              </Button>
+                            </div>
+                          }
+                        >
+                          {rem.title}
+                        </SimpleCell>
+                      ))
+                    )}
+                  </Group>
+                )}
+
+                {/* Блок Заметки */}
+                <Group
+                  header={
+                    <Header
+                      aside={
                         !isReadOnlyView && (
                           <Button
-                            mode="tertiary"
                             size="s"
-                            onClick={() => handleDeleteLog(log.id)}
+                            mode="tertiary"
+                            onClick={() => openEditPlantModal(selectedPlant)}
                           >
-                            <Trash2 size={16} color="#99A2AD" />
+                            Редактировать
                           </Button>
                         )
                       }
                     >
-                      <span style={{ fontWeight: 600 }}>{dateStr}</span>
-                    </SimpleCell>
-                  );
-                })
-              )}
-            </Group>
-          ) : (
-            <Group>
-              <SimpleCell subtitle={formatDaysAgo(selectedPlant.last_watered_at)}>
-                Последний полив
-              </SimpleCell>
-              <SimpleCell
-                subtitle={
-                  plantLogs.find((l) => l.type === 'fertilizing')?.text || 'Записей не было'
-                }
-              >
-                Последняя подкормка
-              </SimpleCell>
-              <SimpleCell
-                subtitle={
-                  plantLogs.find((l) => l.type === 'blooming')
-                    ? formatLogDate(
-                        plantLogs.find((l) => l.type === 'blooming')!.event_date
-                      ).dateStr
-                    : 'Не отмечалось'
-                }
-              >
-                Дата цветения
-              </SimpleCell>
-            </Group>
-          )}
-        </>
-      )}
-      <div style={{ height: 60 }} />
-    </Panel>
-  );
+                      Заметки
+                    </Header>
+                  }
+                >
+                  <Div style={{ paddingTop: 4 }}>
+                    <Text style={{ color: selectedPlant.notes ? 'inherit' : '#818C99' }}>
+                      {selectedPlant.notes || 'Заметок пока нет. Укажите здесь подвой, грунт или особенности полива.'}
+                    </Text>
+                  </Div>
+                </Group>
+
+                {/* Архивация / восстановление */}
+                {!isReadOnlyView && (
+                  <Group>
+                    <Div>
+                      {selectedPlant.is_archived ? (
+                        <Button
+                          size="l"
+                          stretched
+                          mode="primary"
+                          before={<RotateCcw size={18} />}
+                          onClick={() => handleToggleArchive(selectedPlant, false)}
+                        >
+                          Восстановить из архива
+                        </Button>
+                      ) : (
+                        <Button
+                          size="l"
+                          stretched
+                          mode="secondary"
+                          appearance="negative"
+                          before={<Archive size={18} />}
+                          onClick={() => handleToggleArchive(selectedPlant, true)}
+                        >
+                          Убрать в личный архив
+                        </Button>
+                      )}
+                    </Div>
+                  </Group>
+                )}
+              </>
+            )}
+
+            {/* ВКЛАДКА 2: ЖУРНАЛ */}
+            {detailTab === 'journal' && (
+              <Group>
+                <Div style={{ display: 'flex', gap: 8, alignItems: 'center', paddingBottom: 0 }}>
+                  <div style={{ flex: 1 }}>
+                    <Input
+                      before={<SearchIcon size={16} color="#818C99" />}
+                      placeholder="Поиск в журнале..."
+                      value={logSearch}
+                      onChange={(e) => setLogSearch(e.target.value)}
+                    />
+                  </div>
+                  {!isReadOnlyView && (
+                    <Button
+                      size="m"
+                      mode="outline"
+                      after={<PenLine size={16} />}
+                      onClick={() => {
+                        setNewLogType('note');
+                        setNewLogDate(new Date().toISOString().slice(0, 16));
+                        setActiveModal('add-log');
+                      }}
+                    >
+                      Написать
+                    </Button>
+                  )}
+                </Div>
+
+                <SubnavigationBar>
+                  <SubnavigationButton
+                    selected={logTypeFilter === 'all'}
+                    onClick={() => setLogTypeFilter('all')}
+                  >
+                    Все
+                  </SubnavigationButton>
+                  <SubnavigationButton
+                    selected={logTypeFilter === 'watering'}
+                    onClick={() => setLogTypeFilter('watering')}
+                  >
+                    Полив
+                  </SubnavigationButton>
+                  <SubnavigationButton
+                    selected={logTypeFilter === 'fertilizing'}
+                    onClick={() => setLogTypeFilter('fertilizing')}
+                  >
+                    Удобрение
+                  </SubnavigationButton>
+                  <SubnavigationButton
+                    selected={logTypeFilter === 'spraying'}
+                    onClick={() => setLogTypeFilter('spraying')}
+                  >
+                    Обработка
+                  </SubnavigationButton>
+                  <SubnavigationButton
+                    selected={logTypeFilter === 'repotting'}
+                    onClick={() => setLogTypeFilter('repotting')}
+                  >
+                    Пересадка
+                  </SubnavigationButton>
+                  <SubnavigationButton
+                    selected={logTypeFilter === 'blooming'}
+                    onClick={() => setLogTypeFilter('blooming')}
+                  >
+                    Цветение
+                  </SubnavigationButton>
+                </SubnavigationBar>
+
+                {filteredLogs.length === 0 ? (
+                  <Div style={{ textAlign: 'center', color: '#818C99', padding: 24 }}>
+                    Записей пока нет
+                  </Div>
+                ) : (
+                  filteredLogs.map((log) => {
+                    const { dateStr, timeStr } = formatLogDate(log.event_date);
+                    return (
+                      <SimpleCell
+                        key={log.id}
+                        before={renderLogIcon(log.type)}
+                        subtitle={
+                          <div>
+                            <div>{`${log.text} в ${timeStr}`}</div>
+                            {log.photo_url && (
+                              <img
+                                src={log.photo_url}
+                                alt="log"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const idx = allPlantPhotos.indexOf(log.photo_url!);
+                                  openFullScreenPhoto(idx >= 0 ? idx : 0);
+                                }}
+                                style={{
+                                  marginTop: 6,
+                                  width: 72,
+                                  height: 72,
+                                  borderRadius: 8,
+                                  objectFit: 'cover',
+                                }}
+                              />
+                            )}
+                          </div>
+                        }
+                        after={
+                          !isReadOnlyView && (
+                            <Button
+                              mode="tertiary"
+                              size="s"
+                              onClick={() => handleDeleteLog(log.id)}
+                            >
+                              <Trash2 size={16} color="#99A2AD" />
+                            </Button>
+                          )
+                        }
+                      >
+                        <span style={{ fontWeight: 600 }}>{dateStr}</span>
+                      </SimpleCell>
+                    );
+                  })
+                )}
+              </Group>
+            )}
+
+            {/* ВКЛАДКА 3: ФОТО */}
+            {detailTab === 'photos' && (
+              <Group>
+                <Div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                  }}
+                >
+                  <Title level="3" weight="2">
+                    {allPlantPhotos.length} фото
+                  </Title>
+                  {!isReadOnlyView && (
+                    <Button
+                      mode="outline"
+                      before={<ImageIcon size={16} />}
+                      loading={uploadingPhoto}
+                      onClick={() => quickPhotoFileRef.current?.click()}
+                    >
+                      Добавить фото
+                    </Button>
+                  )}
+                </Div>
+
+                <Div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(3, 1fr)',
+                    gap: 8,
+                    paddingTop: 0,
+                  }}
+                >
+                  {allPlantPhotos.map((url, idx) => (
+                    <img
+                      key={url + idx}
+                      src={url}
+                      alt={`photo-${idx}`}
+                      onClick={() => openFullScreenPhoto(idx)}
+                      style={{
+                        width: '100%',
+                        aspectRatio: '1 / 1',
+                        borderRadius: 10,
+                        objectFit: 'cover',
+                        cursor: 'pointer',
+                      }}
+                    />
+                  ))}
+                </Div>
+              </Group>
+            )}
+          </>
+        )}
+        <div style={{ height: 60 }} />
+      </Panel>
+    );
+  };
 
   return (
     <ConfigProvider>
       <AdaptivityProvider>
         <AppRoot>
+          {/* Скрытые input для выбора фото из галереи телефона */}
+          <input
+            ref={addPlantFileRef}
+            type="file"
+            accept="image/*"
+            style={{ display: 'none' }}
+            onChange={async (e) => {
+              const f = e.target.files?.[0];
+              if (f) {
+                const url = await uploadFileToPersonalVkAlbum(f, newPlantName);
+                if (url) setNewPlantPhoto(url);
+              }
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={editPlantFileRef}
+            type="file"
+            accept="image/*"
+            style={{ display: 'none' }}
+            onChange={async (e) => {
+              const f = e.target.files?.[0];
+              if (f) {
+                const url = await uploadFileToPersonalVkAlbum(f, editName);
+                if (url) setEditPhoto(url);
+              }
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={quickPhotoFileRef}
+            type="file"
+            accept="image/*"
+            style={{ display: 'none' }}
+            onChange={async (e) => {
+              const f = e.target.files?.[0];
+              if (f) await handleQuickPhotoUpload(f);
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={logPhotoFileRef}
+            type="file"
+            accept="image/*"
+            style={{ display: 'none' }}
+            onChange={async (e) => {
+              const f = e.target.files?.[0];
+              if (f) {
+                const url = await uploadFileToPersonalVkAlbum(
+                  f,
+                  selectedPlant?.name || ''
+                );
+                if (url) setNewLogPhoto(url);
+              }
+              e.target.value = '';
+            }}
+          />
+
           <SplitLayout modal={modal} popout={snackbar}>
             <SplitCol>
               {activeStory === 'plants' && (
@@ -919,6 +2225,15 @@ export function App() {
                           onClick={() => setActiveModal('add-plant')}
                         >
                           Добавить
+                        </Button>
+                      }
+                      after={
+                        <Button
+                          size="s"
+                          mode={me?.notifications_enabled ? 'primary' : 'secondary'}
+                          onClick={handleTogglePushNotifications}
+                        >
+                          <Bell size={16} />
                         </Button>
                       }
                     >
@@ -936,13 +2251,13 @@ export function App() {
                           selected={plantFilter === 'all'}
                           onClick={() => setPlantFilter('all')}
                         >
-                          Все ({myPlants.length})
+                          Все ({activeNonArchivedPlants.length})
                         </SubnavigationButton>
                         <SubnavigationButton
                           selected={plantFilter === 'dry'}
                           onClick={() => setPlantFilter('dry')}
                         >
-                          Пора полить
+                          Пора полить ({dryPlantsCount})
                         </SubnavigationButton>
                         <SubnavigationButton
                           selected={plantFilter === 'blooming'}
@@ -950,13 +2265,27 @@ export function App() {
                         >
                           Цветут 🌸
                         </SubnavigationButton>
+                        <SubnavigationButton
+                          selected={plantFilter === 'archived'}
+                          onClick={() => setPlantFilter('archived')}
+                        >
+                          Архив ({archivedPlants.length})
+                        </SubnavigationButton>
                       </SubnavigationBar>
                     </Group>
 
                     <Group>
                       {filteredPlants.length === 0 ? (
                         <Div style={{ textAlign: 'center', color: '#818C99', padding: 32 }}>
-                          Нажмите «Добавить», чтобы завести первое растение
+                          {plantFilter === 'archived'
+                            ? 'В личном архиве пока пусто'
+                            : activeNonArchivedPlants.length === 0
+                            ? 'Нажмите «Добавить», чтобы завести первое растение'
+                            : plantFilter === 'dry'
+                            ? 'Все растения политы 💧'
+                            : plantFilter === 'blooming'
+                            ? 'Сейчас ни одно растение не цветёт'
+                            : 'По вашему запросу ничего не найдено'}
                         </Div>
                       ) : (
                         filteredPlants.map((plant) => (
@@ -976,28 +2305,31 @@ export function App() {
                               </div>
                             }
                             after={
-                              <div
-                                onClick={(e) => handleQuickWater(e, plant)}
-                                style={{
-                                  width: 42,
-                                  height: 42,
-                                  borderRadius: '50%',
-                                  backgroundColor: '#E8F4FD',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  cursor: 'pointer',
-                                }}
-                              >
-                                <Droplets size={22} color="#2D81E0" />
-                              </div>
+                              !plant.is_archived && (
+                                <div
+                                  onClick={(e) => handleQuickWater(e, plant)}
+                                  style={{
+                                    width: 42,
+                                    height: 42,
+                                    borderRadius: '50%',
+                                    backgroundColor: '#E8F4FD',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  <Droplets size={22} color="#2D81E0" />
+                                </div>
+                              )
                             }
                             onClick={async () => {
                               setSelectedPlant(plant);
                               setIsReadOnlyView(false);
+                              setDetailTab('care');
                               setLogSearch('');
                               setLogTypeFilter('all');
-                              await loadLogsForPlant(plant.id);
+                              await loadLogsAndRemindersForPlant(plant.id);
                               setActivePanel('detail');
                             }}
                           >
@@ -1238,9 +2570,10 @@ export function App() {
                               onClick={async () => {
                                 setSelectedPlant(plant);
                                 setIsReadOnlyView(true);
+                                setDetailTab('care');
                                 setLogSearch('');
                                 setLogTypeFilter('all');
-                                await loadLogsForPlant(plant.id);
+                                await loadLogsAndRemindersForPlant(plant.id);
                               }}
                             >
                               <span style={{ fontWeight: 600 }}>
