@@ -50,27 +50,23 @@ async function callVkApi(method, params) {
   return json.response;
 }
 
-// Загрузка бинарного JPEG на upload_url ВКонтакте без сторонних библиотек
+// Загрузка бинарного JPEG на upload_url ВКонтакте через стандартный FormData
 async function uploadJpegToVkServer(uploadUrl, jpegBuffer) {
-  const boundary = '----CitrusClubBoundary' + Date.now().toString(16);
-  const header = Buffer.from(
-    `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="file1"; filename="plant.jpg"\r\n` +
-      `Content-Type: image/jpeg\r\n\r\n`,
-    'utf8'
-  );
-  const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
-  const payload = Buffer.concat([header, jpegBuffer, footer]);
+  const formData = new FormData();
+  const blob = new Blob([jpegBuffer], { type: 'image/jpeg' });
+  formData.append('file1', blob, 'plant.jpg');
 
   const res = await fetch(uploadUrl, {
     method: 'POST',
-    headers: {
-      'Content-Type': `multipart/form-data; boundary=${boundary}`,
-      'Content-Length': String(payload.length),
-    },
-    body: payload,
+    body: formData,
   });
-  return res.json();
+
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`Некорректный ответ сервера ВК: ${text.slice(0, 120)}`);
+  }
 }
 
 // Проверка работы сервера для Render и cron-job.org
@@ -121,9 +117,22 @@ app.post('/api/upload-vk-photo', async (req, res) => {
       return res.status(400).json({ error: 'Некорректный адрес загрузки' });
     }
 
-    const rawBase64 = image_base64.replace(/^data:image\/\w+;base64,/, '');
+    const rawBase64 = String(image_base64).replace(/^data:[^;]+;base64,/, '');
     const jpegBuffer = Buffer.from(rawBase64, 'base64');
+
+    if (jpegBuffer.length < 100) {
+      return res
+        .status(400)
+        .json({ error: `Пустой файл изображения (${jpegBuffer.length} Б)` });
+    }
+
     const uploadResult = await uploadJpegToVkServer(upload_url, jpegBuffer);
+
+    if (!uploadResult.photos_list || uploadResult.photos_list === '[]') {
+      return res.status(400).json({
+        error: `ВК отклонил фото (${jpegBuffer.length} Б): ${JSON.stringify(uploadResult)}`,
+      });
+    }
 
     return res.json(uploadResult);
   } catch (err) {
@@ -131,6 +140,7 @@ app.post('/api/upload-vk-photo', async (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 });
+
 // Ежедневная проверка и рассылка фоновых push-уведомлений ВКонтакте
 async function processDailyReminders() {
   if (!VK_SERVICE_TOKEN) return;
@@ -317,8 +327,8 @@ vk.updates.on('message_new', async (context) => {
         .eq('vk_id', context.replyMessage.senderId)
         .single();
       targetUser = data;
-    } else if (arg.match(/\[id(\d+)\|[^\]]+\]/)) {
-      const mentionedId = Number(arg.match(/\[id(\d+)\|[^\]]+\]/)[1]);
+    } else if (arg.match(/\[id(\d+)\Vert{}[^\]]+\]/)) {
+      const mentionedId = Number(arg.match(/\[id(\d+)\Vert{}[^\]]+\]/)[1]);
       const { data } = await supabase
         .from('users')
         .select('*')
