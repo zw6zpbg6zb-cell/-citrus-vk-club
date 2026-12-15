@@ -638,15 +638,23 @@ export function App() {
     showToast(`Отмечен полив: ${plant.name}`);
   };
 
-  const handleAddPlant = async () => {
-    if (!newPlantName.trim() || !me) return;
+    const handleAddPlant = async () => {
+    if (!newPlantName.trim()) {
+      showToast('Введите название или сорт растения');
+      return;
+    }
+    if (!me) {
+      showToast('Ошибка профиля пользователя, перезагрузите приложение');
+      return;
+    }
+
     const photoToSave = newPlantPhoto.trim() || DEFAULT_PLANT_PHOTO;
     const waterVol = parseFloat(newPlantWaterVolume.replace(',', '.')) || 1;
     const potVol = newPlantPotVolume
       ? parseFloat(newPlantPotVolume.replace(',', '.'))
       : null;
 
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('plants')
       .insert({
         user_id: me.vk_id,
@@ -664,18 +672,23 @@ export function App() {
       .select()
       .single();
 
-    if (data) {
-      setMyPlants((prev) => [data, ...prev]);
-      if (newPlantPhoto.trim()) {
-        await supabase.from('care_logs').insert({
-          plant_id: data.id,
-          user_id: me.vk_id,
-          type: 'photo',
-          text: 'Первое фото растения',
-          photo_url: newPlantPhoto.trim(),
-          event_date: new Date().toISOString(),
-        });
-      }
+    if (error || !data) {
+      console.error('Ошибка добавления растения:', error);
+      showToast(`Ошибка базы: ${error?.message || 'не удалось сохранить'}`);
+      return;
+    }
+
+    setMyPlants((prev) => [data, ...prev]);
+
+    if (newPlantPhoto.trim()) {
+      await supabase.from('care_logs').insert({
+        plant_id: data.id,
+        user_id: me.vk_id,
+        type: 'photo',
+        text: 'Первое фото растения',
+        photo_url: newPlantPhoto.trim(),
+        event_date: new Date().toISOString(),
+      });
     }
 
     setNewPlantName('');
@@ -690,7 +703,6 @@ export function App() {
     setActiveModal(null);
     showToast('Растение добавлено');
   };
-
   const openEditPlantModal = (plant: Plant) => {
     setEditName(plant.name);
     setEditSpecies(plant.species || '');
