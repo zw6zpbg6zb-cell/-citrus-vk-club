@@ -178,13 +178,19 @@ function addDaysToToday(days: number): string {
 // Сжатие фото с телефона перед отправкой в личный альбом ВК
 function compressImageFile(file: File, maxSide = 1200, quality = 0.82): Promise<string> {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('Неверный формат изображения'));
-      img.onload = () => {
-        let { width, height } = img;
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Не удалось открыть выбранное фото'));
+    };
+    img.onload = () => {
+      try {
+        let width = img.naturalWidth || img.width;
+        let height = img.naturalHeight || img.height;
+        if (!width || !height) {
+          throw new Error('Не удалось определить размер фото');
+        }
         if (width > maxSide || height > maxSide) {
           if (width > height) {
             height = Math.round((height * maxSide) / width);
@@ -199,15 +205,21 @@ function compressImageFile(file: File, maxSide = 1200, quality = 0.82): Promise<
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          reject(new Error('Ошибка обработки изображения'));
-          return;
+          throw new Error('Ошибка обработки изображения');
         }
         ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
-      };
-      img.src = String(reader.result);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        if (!dataUrl || dataUrl === 'data:,' || dataUrl.length < 100) {
+          throw new Error('Не удалось сжать фото в JPEG');
+        }
+        resolve(dataUrl);
+      } catch (err) {
+        reject(err);
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
     };
-    reader.readAsDataURL(file);
+    img.src = objectUrl;
   });
 }
 
@@ -300,7 +312,7 @@ export function App() {
     );
   };
 
-   // Вызов VK API с IP-адреса телефона через VK Bridge
+  // Вызов VK API с IP-адреса телефона через VK Bridge
   const callVkApiFromClient = async <T = any>(
     method: string,
     params: Record<string, string | number>
