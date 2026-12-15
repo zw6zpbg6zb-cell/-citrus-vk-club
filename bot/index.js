@@ -107,76 +107,30 @@ app.get('/api/check-access', async (req, res) => {
   }
 });
 
-// Загрузка фото из галереи в личный закрытый альбом «Цитрусинчик» пользователя ВК
+// Прокси-загрузка JPEG на upload_url ВКонтакте (сам upload_url не привязан к IP)
 app.post('/api/upload-vk-photo', async (req, res) => {
-  const { user_token, image_base64, caption } = req.body || {};
-  if (!user_token || !image_base64) {
-    return res.status(400).json({ error: 'Не передан токен или изображение' });
+  const { upload_url, image_base64 } = req.body || {};
+  if (!upload_url || !image_base64) {
+    return res
+      .status(400)
+      .json({ error: 'Не передан upload_url или изображение' });
   }
 
   try {
-    // 1. Ищем личный альбом «Цитрусинчик» у пользователя
-    const albums = await callVkApi('photos.getAlbums', {
-      access_token: user_token,
-    });
-
-    let album = (albums.items || []).find((a) => a.title === 'Цитрусинчик');
-
-    // 2. Если альбома ещё нет — создаём закрытый («Только я»)
-    if (!album) {
-      album = await callVkApi('photos.createAlbum', {
-        access_token: user_token,
-        title: 'Цитрусинчик',
-        description: 'Фотографии растений из дневника цитрусовода',
-        privacy_view: 'only_me',
-        privacy_comment: 'only_me',
-      });
+    if (!String(upload_url).startsWith('https://')) {
+      return res.status(400).json({ error: 'Некорректный адрес загрузки' });
     }
 
-    // 3. Получаем сервер для загрузки фото в этот альбом
-    const uploadServer = await callVkApi('photos.getUploadServer', {
-      access_token: user_token,
-      album_id: String(album.id),
-    });
-
-    // 4. Декодируем base64 и отправляем на сервер ВК
     const rawBase64 = image_base64.replace(/^data:image\/\w+;base64,/, '');
     const jpegBuffer = Buffer.from(rawBase64, 'base64');
-    const uploadResult = await uploadJpegToVkServer(
-      uploadServer.upload_url,
-      jpegBuffer
-    );
+    const uploadResult = await uploadJpegToVkServer(upload_url, jpegBuffer);
 
-    if (!uploadResult.photos_list || uploadResult.photos_list === '[]') {
-      throw new Error('Сервер ВК не принял файл изображения');
-    }
-
-    // 5. Сохраняем фото в альбоме и получаем прямую ссылку максимального размера
-    const saved = await callVkApi('photos.save', {
-      access_token: user_token,
-      album_id: String(album.id),
-      server: String(uploadResult.server),
-      photos_list: uploadResult.photos_list,
-      hash: uploadResult.hash,
-      caption: (caption || '').slice(0, 200),
-    });
-
-    const photo = saved[0];
-    const bestSize = (photo.sizes || []).sort(
-      (a, b) => b.width * b.height - a.width * a.height
-    )[0];
-
-    if (!bestSize || !bestSize.url) {
-      throw new Error('Не удалось получить ссылку на сохранённое фото');
-    }
-
-    return res.json({ url: bestSize.url });
+    return res.json(uploadResult);
   } catch (err) {
-    console.error('VK photo upload error:', err.message);
+    console.error('VK photo upload proxy error:', err.message);
     return res.status(500).json({ error: err.message });
   }
 });
-
 // Ежедневная проверка и рассылка фоновых push-уведомлений ВКонтакте
 async function processDailyReminders() {
   if (!VK_SERVICE_TOKEN) return;
