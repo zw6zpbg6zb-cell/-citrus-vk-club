@@ -327,8 +327,8 @@ vk.updates.on('message_new', async (context) => {
         .eq('vk_id', context.replyMessage.senderId)
         .single();
       targetUser = data;
-    } else if (arg.match(/\[id(\d+)\Vert{}[^\]]+\]/)) {
-      const mentionedId = Number(arg.match(/\[id(\d+)\Vert{}[^\]]+\]/)[1]);
+    } else if (arg.match(/\[id(\d+)\|[^\]]+\]/)) {
+      const mentionedId = Number(arg.match(/\[id(\d+)\|[^\]]+\]/)[1]);
       const { data } = await supabase
         .from('users')
         .select('*')
