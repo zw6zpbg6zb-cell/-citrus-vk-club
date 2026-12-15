@@ -7,11 +7,24 @@
       content="width=device-width, initial-scale=1, shrink-to-fit=no, user-scalable=no, viewport-fit=cover"
     />
     <title>Цитрус Клуб</title>
-    <script src="https://cdn.jsdelivr.net/npm/eruda"></script>
-    <script>eruda.init();</script>
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      function showErr(text) {
+        var box = document.createElement('div');
+        box.style.cssText = 'color:#d00;background:#fff0f0;padding:12px;margin:8px;border:1px solid #d00;font:13px/1.4 monospace;word-break:break-all;';
+        box.textContent = text;
+        document.body.appendChild(box);
+      }
+      window.addEventListener('error', function (e) {
+        showErr('JS ERROR: ' + e.message + ' [' + e.filename + ':' + e.lineno + ']');
+      });
+      window.addEventListener('unhandledrejection', function (e) {
+        var msg = e.reason && e.reason.stack ? e.reason.stack : String(e.reason);
+        showErr('PROMISE ERROR: ' + msg);
+      });
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
